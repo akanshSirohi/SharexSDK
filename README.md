@@ -268,6 +268,76 @@ function sendAll() {
 }
 ```
 
+### Plugin files
+
+Call these methods after the SDK's `open` or `reconnect` event. ShareX stores files under the connected plugin's identity. Installed plugins and development connections use separate storage.
+
+```ts
+type FileMetadata = {
+  id: string;
+  filename: string;
+  size: number;        // Bytes
+  mimeType: string;
+  createdAt: number;   // Unix time in milliseconds
+  expiresAt: number | null;
+};
+
+type FileOptions = { expiresAt?: number | null };
+
+createFile(file: File, options?: FileOptions): Promise<FileMetadata>;
+createFile(blob: Blob, options: FileOptions & { filename: string }): Promise<FileMetadata>;
+readFile(id: string): Promise<{ blob: Blob; metadata: FileMetadata }>;
+listFiles(): Promise<FileMetadata[]>;
+deleteFile(id: string): Promise<void>;
+deleteJSONFile(filename: string): Promise<void>;
+
+createJSONFile(filename: string, data: object | unknown[], callback: (response: {
+  action: 'return_create_json_file'; result: boolean;
+}) => void): void;
+readJSONFile(filename: string, callback: (response: {
+  action: 'return_read_json_file'; data: string;
+}) => void): void;
+```
+
+Save a browser `File` and read its original bytes. ShareX keeps the file's name, uses its MIME type, and defaults to `application/octet-stream` when the type is empty. Each completed upload gets its own ID, even when filenames match.
+
+```js
+const saved = await sdk.createFile(fileInput.files[0]);
+const { blob, metadata } = await sdk.readFile(saved.id);
+console.log(metadata.filename, blob.size);
+```
+
+Pass a filename for a `Blob`. Files are persistent when you omit `expiresAt` or pass `null`. For temporary files, pass a future Unix timestamp in milliseconds. The app checks the timestamp against its own clock.
+
+```js
+const temporary = await sdk.createFile(
+  new Blob(['Export ready'], { type: 'text/plain' }),
+  { filename: 'export.txt', expiresAt: Date.now() + 60 * 60 * 1000 }
+);
+```
+
+`listFiles()` returns metadata for persistent files, unexpired temporary files, and files saved through `createJSONFile()`. Use any listed ID with `readFile()` or `deleteFile()`.
+
+```js
+const files = await sdk.listFiles();
+console.log(files.map(({ id, filename, expiresAt }) => ({ id, filename, expiresAt })));
+await sdk.deleteFile(temporary.id);
+```
+
+`createJSONFile` and `readJSONFile` keep their callback signatures. `readJSONFile` supplies JSON text in `response.data`. Use `deleteJSONFile` with the same name passed to those methods, with or without the `.json` suffix.
+
+```js
+await sdk.deleteJSONFile('previous-export');
+```
+
+Legacy file metadata uses the stored `.json` filename and its last-modified time for `createdAt`. ShareX never stored a separate creation timestamp for these files.
+
+The app sends file bytes in acknowledged 256 KiB chunks and supports uploads and Blob downloads up to 64 MiB per file. Each connection can have up to eight open transfers. The SDK assembles downloads into a Blob in the browser. The app publishes uploads only after writing and syncing the complete file. It discards incomplete uploads on disconnect or after 60 seconds of inactivity, checked every 15 seconds. Listing or starting an upload also clears staging files left by a previous app process. Expired files are unavailable immediately. The app removes expired file data when a listing or an operation by ID encounters it.
+
+New file methods reject on missing files, invalid input, storage failures, disconnects, and request timeouts. Server errors expose a `code` such as `NOT_FOUND`, `INVALID_ARGUMENT`, or `STORAGE_ERROR`. If upload confirmation times out or the connection drops near completion, list files before retrying to see whether the app committed the file.
+
+Older ShareX app versions still support `createJSONFile` and `readJSONFile`. The new file methods, including `deleteJSONFile`, require an app build with the plugin file API. Older builds ignore the new requests, which reject with `TIMEOUT` after 15 seconds.
+
 ### JSON Based DB Methods
 
 JSON DB works by storing multiple objects in an array and then performing operations on it. The DB is stored in the following format:-
