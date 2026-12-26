@@ -47,17 +47,12 @@ const developmentLogo = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTI1NHB0IiBoZ
             MSG_ARRIVE: "msg_arrive",
             GET_PUBLIC_DATA_OF_USER: "get_public_data_of_user",
             RETURN_PUBLIC_DATA_OF_USER: "return_public_data_of_user",
-            CREATE_JSON_FILE: "create_json_file",
-            RETURN_CREATE_JSON_FILE: "return_create_json_file",
-            READ_JSON_FILE: "read_json_file",
-            RETURN_READ_JSON_FILE: "return_read_json_file",
         };
 
         // Internal Callback Functions
         #returnAllUsers = null; // Default return all users
         #returnPublicDataOfUser = null; // Default return public data of user
-        #returnCreateJSONFile = null; // Default return create json file
-        #returnReadJSONFile = null; // Default return read json file
+        #fileClient = null;
 
         // Default websocket
         #websocket = null;
@@ -146,6 +141,7 @@ const developmentLogo = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTI1NHB0IiBoZ
             this.#websocket = socket;
             this.#websocket.addEventListener("open", (event) => {
                 if (this.#websocket !== socket || this.#stopped) return;
+                this.#fileClient = new PluginFileClient(socket);
                 this.#connectionStatus = true;
                 this.#setDevelopmentStatus('Connected to ShareX', 'online');
                 this.#websocket.send(JSON.stringify({
@@ -182,6 +178,8 @@ const developmentLogo = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTI1NHB0IiBoZ
     
             this.#websocket.addEventListener("close", (event) => {
                 if (this.#websocket !== socket) return;
+                this.#fileClient?.close();
+                this.#fileClient = null;
                 this.#connectionStatus = false;
                 this.#setDevelopmentStatus('Disconnected. Retrying…');
                 this.#init_websocket = false;
@@ -201,6 +199,7 @@ const developmentLogo = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTI1NHB0IiBoZ
                 let data = event.data;
                 try { data = JSON.parse(data); } catch { return; }
                 if (!data || typeof data.action !== 'string') return;
+                if (this.#fileClient?.handleMessage(data)) return;
                 switch (data.action) {
                     case this.#serverActions.RETURN_ALL_USERS:
                         if (this.#returnAllUsers != null) {
@@ -227,16 +226,6 @@ const developmentLogo = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTI1NHB0IiBoZ
                             this.#returnPublicDataOfUser(data.public_data);
                         }
                         break;
-                    case this.#serverActions.RETURN_CREATE_JSON_FILE:
-                        if (this.#returnCreateJSONFile != null) {
-                            this.#returnCreateJSONFile(data);
-                        }
-                        break;
-                    case this.#serverActions.RETURN_READ_JSON_FILE:
-                        if (this.#returnReadJSONFile != null) {
-                            this.#returnReadJSONFile(data);
-                        }
-                        break;
                     default:
                         if(data.action.startsWith('db_action_') && this.#db_instance !== null) {
                             this.#db_instance.websocket_handleDBAction(data);
@@ -254,6 +243,8 @@ const developmentLogo = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTI1NHB0IiBoZ
             clearTimeout(this.#reconnect_timer);
             this.#reconnect_timer = null;
             const socket = this.#websocket;
+            this.#fileClient?.close();
+            this.#fileClient = null;
             this.#websocket = null;
             this.#connectionStatus = false;
             this.#init_websocket = false;
@@ -485,14 +476,8 @@ const developmentLogo = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTI1NHB0IiBoZ
             if(typeof callback !== 'function') {
                 throw new Error('Callback must be a function');
             }
-            this.#returnCreateJSONFile = callback;
-            this.#websocket.send(JSON.stringify({
-                action: this.#serverActions.CREATE_JSON_FILE,
-                data: {
-                    filename: filename,
-                    data: data
-                }
-            }));
+            this.#connectedFileClient().legacy('create_json_file', { filename, data })
+                .then(callback, () => callback({ action: 'return_create_json_file', result: false }));
         }
 
         /**
@@ -510,15 +495,207 @@ const developmentLogo = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTI1NHB0IiBoZ
             if(typeof callback !== 'function') {
                 throw new Error('Callback must be a function');
             }
-            this.#returnReadJSONFile = callback;
-            this.#websocket.send(JSON.stringify({
-                action: this.#serverActions.READ_JSON_FILE,
-                data: {
-                    filename: filename
-                }
-            }));
+            this.#connectedFileClient().legacy('read_json_file', { filename })
+                .then(callback, () => callback({ action: 'return_read_json_file', data: '{}' }));
         }
 
+        async createFile(file, options = {}) {
+            return this.#connectedFileClient().create(file, options);
+        }
+
+        async readFile(id) {
+            return this.#connectedFileClient().read(id);
+        }
+
+        async listFiles() {
+            return this.#connectedFileClient().list();
+        }
+
+        async deleteFile(id) {
+            await this.#connectedFileClient().request('delete', { id });
+        }
+
+        async deleteJSONFile(filename) {
+            await this.#connectedFileClient().request('delete_json', { filename });
+        }
+
+        #connectedFileClient() {
+            if (!this.#fileClient) throw new Error('WebSocket not connected');
+            return this.#fileClient;
+        }
+    }
+
+    const FILE_CHUNK_BYTES = 256 * 1024;
+    const MAX_FILE_BYTES = 64 * 1024 * 1024;
+    const FILE_REQUEST_TIMEOUT_MS = 15_000;
+    const FILE_RESPONSE = 'plugin_file_result';
+    const LEGACY_RESPONSES = ['return_create_json_file', 'return_read_json_file'];
+
+    class PluginFileClient {
+        #socket;
+        #closed = false;
+        #sequence = 0;
+        #pending = new Map();
+        #legacyRequests = new Map();
+        #legacyQueues = new Map();
+
+        constructor(socket) {
+            this.#socket = socket;
+        }
+
+        #nextId() {
+            return String(++this.#sequence);
+        }
+
+        #send(message, responseAction, requestId) {
+            if (this.#closed) return Promise.reject(new Error('WebSocket disconnected'));
+            const legacy = responseAction !== FILE_RESPONSE;
+            return new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    const error = Object.assign(new Error('Plugin file request timed out'), { code: 'TIMEOUT' });
+                    this.#settle(requestId, error);
+                    if (legacy) {
+                        // An older app can still send an uncorrelated reply to this request.
+                        this.close();
+                        this.#socket.close();
+                    }
+                }, FILE_REQUEST_TIMEOUT_MS);
+                this.#pending.set(requestId, { responseAction, resolve, reject, timer });
+                if (legacy) this.#legacyRequests.set(responseAction, requestId);
+                try {
+                    this.#socket.send(JSON.stringify({ ...message, requestId }));
+                } catch (error) {
+                    this.#settle(requestId, error);
+                }
+            });
+        }
+
+        #settle(id, error, result) {
+            const pending = this.#pending.get(id);
+            clearTimeout(pending.timer);
+            this.#pending.delete(id);
+            if (id === this.#legacyRequests.get(pending.responseAction)) {
+                this.#legacyRequests.delete(pending.responseAction);
+            }
+            if (error) pending.reject(error);
+            else pending.resolve(result);
+        }
+
+        handleMessage(message) {
+            const legacy = LEGACY_RESPONSES.includes(message.action);
+            if (!legacy && message.action !== FILE_RESPONSE) return false;
+            const id = message.requestId ?? this.#legacyRequests.get(message.action);
+            if (this.#pending.get(id)?.responseAction !== message.action) return true;
+            if (legacy) {
+                const { requestId, ...response } = message;
+                this.#settle(id, null, response);
+            } else if (message.ok) {
+                this.#settle(id, null, message.data);
+            } else {
+                this.#settle(id, Object.assign(new Error(message.message || 'Plugin file request failed'), {
+                    code: message.code
+                }));
+            }
+            return true;
+        }
+
+        close() {
+            this.#closed = true;
+            for (const id of this.#pending.keys()) this.#settle(id, new Error('WebSocket disconnected'));
+        }
+
+        request(operation, data, id = this.#nextId()) {
+            return this.#send({ action: 'plugin_file', operation, data }, FILE_RESPONSE, id);
+        }
+
+        legacy(action, data) {
+            const send = () => this.#send({ action, data }, 'return_' + action, this.#nextId());
+            const previous = this.#legacyQueues.get(action);
+            const result = previous ? previous.then(send, send) : send();
+            this.#legacyQueues.set(action, result);
+            const clear = () => {
+                if (this.#legacyQueues.get(action) === result) this.#legacyQueues.delete(action);
+            };
+            result.then(clear, clear);
+            return result;
+        }
+
+        #endTransfer(transferId) {
+            if (this.#closed) return;
+            try {
+                this.#socket.send(JSON.stringify({
+                    action: 'plugin_file', operation: 'transfer_end', requestId: this.#nextId(), data: { transferId }
+                }));
+            } catch {
+                // The app also cleans up disconnected and idle transfers.
+            }
+        }
+
+        async create(file, options) {
+            if (!(file instanceof Blob)) throw new TypeError('Expected a File or Blob');
+            const filename = typeof file.name === 'string' ? file.name : options.filename;
+            if (typeof filename !== 'string' || filename.length === 0) throw new TypeError('Filename is required');
+            if (file.size > MAX_FILE_BYTES) throw new RangeError('File exceeds the 64 MiB limit');
+            const expiresAt = options.expiresAt ?? null;
+            if (expiresAt !== null && (!Number.isSafeInteger(expiresAt) || expiresAt <= 0)) {
+                throw new TypeError('expiresAt must be a positive integer in milliseconds');
+            }
+            const transferId = this.#nextId();
+            try {
+                await this.request('upload_begin', {
+                    filename, size: file.size, mimeType: file.type || 'application/octet-stream', expiresAt
+                }, transferId);
+                for (let offset = 0; offset < file.size; offset += FILE_CHUNK_BYTES) {
+                    const bytes = new Uint8Array(await file.slice(offset, offset + FILE_CHUNK_BYTES).arrayBuffer());
+                    let binary = '';
+                    for (const byte of bytes) binary += String.fromCharCode(byte);
+                    await this.request('upload_chunk', { transferId, chunk: btoa(binary) });
+                }
+                return await this.request('upload_commit', { transferId });
+            } catch (error) {
+                this.#endTransfer(transferId);
+                throw error;
+            }
+        }
+
+        async read(id) {
+            const transferId = this.#nextId();
+            try {
+                const metadata = await this.request('read_begin', { id }, transferId);
+                const parts = [];
+                let received = 0;
+                let done;
+                do {
+                    const response = await this.request('read_chunk', { transferId });
+                    const bytes = Uint8Array.from(atob(response.chunk), char => char.charCodeAt(0));
+                    received += bytes.length;
+                    done = response.done;
+                    if (received > metadata.size || (!done && bytes.length === 0)) {
+                        throw new Error('Invalid file download chunk');
+                    }
+                    parts.push(bytes);
+                } while (!done);
+                if (received !== metadata.size) throw new Error('File download is incomplete');
+                return { blob: new Blob(parts, { type: metadata.mimeType }), metadata };
+            } catch (error) {
+                this.#endTransfer(transferId);
+                throw error;
+            }
+        }
+
+        async list() {
+            const files = [];
+            let cursor = null;
+            do {
+                const page = await this.request('list', { cursor });
+                if (page.cursor !== null && (typeof page.cursor !== 'string' || page.cursor <= (cursor ?? ''))) {
+                    throw new Error('Invalid file list cursor');
+                }
+                files.push(...page.files);
+                cursor = page.cursor;
+            } while (cursor !== null);
+            return files;
+        }
     }
 
     return SharexSDK;
