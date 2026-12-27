@@ -526,7 +526,6 @@ const developmentLogo = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTI1NHB0IiBoZ
     }
 
     const FILE_CHUNK_BYTES = 256 * 1024;
-    const MAX_FILE_BYTES = 64 * 1024 * 1024;
     const FILE_REQUEST_TIMEOUT_MS = 15_000;
     const FILE_RESPONSE = 'plugin_file_result';
     const LEGACY_RESPONSES = ['return_create_json_file', 'return_read_json_file'];
@@ -635,7 +634,6 @@ const developmentLogo = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTI1NHB0IiBoZ
             if (!(file instanceof Blob)) throw new TypeError('Expected a File or Blob');
             const filename = typeof file.name === 'string' ? file.name : options.filename;
             if (typeof filename !== 'string' || filename.length === 0) throw new TypeError('Filename is required');
-            if (file.size > MAX_FILE_BYTES) throw new RangeError('File exceeds the 64 MiB limit');
             const expiresAt = options.expiresAt ?? null;
             if (expiresAt !== null && (!Number.isSafeInteger(expiresAt) || expiresAt <= 0)) {
                 throw new TypeError('expiresAt must be a positive integer in milliseconds');
